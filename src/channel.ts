@@ -15,6 +15,13 @@ import { resolveWeComAccount } from "./utils.js";
 import { CHANNEL_ID, TEXT_CHUNK_LIMIT } from "./const.js";
 import { uploadAndSendMedia } from "./media-uploader.js";
 
+function normalizeWeComTarget(raw: string): string {
+  return String(raw ?? "")
+    .trim()
+    .replace(new RegExp(`^${CHANNEL_ID}:`, "i"), "")
+    .replace(/^(group|user):/i, "");
+}
+
 /**
  * 使用 SDK 的 sendMessage 主动发送企业微信消息
  * 无需依赖 reqId，直接向指定会话推送消息
@@ -30,9 +37,8 @@ async function sendWeComMessage({
 }): Promise<{ channel: string; messageId: string; chatId: string }> {
   const resolvedAccountId = accountId ?? DEFAULT_ACCOUNT_ID;
 
-  // 从 to 中提取 chatId（格式是 "${CHANNEL_ID}:chatId" 或直接是 chatId）
-  const channelPrefix = new RegExp(`^${CHANNEL_ID}:`, "i");
-  const chatId = to.replace(channelPrefix, "");
+  // 兼容 "wecom:group:xxx" / "group:xxx" / "wecom:user:xxx" / "xxx"
+  const chatId = normalizeWeComTarget(to);
 
   // 获取 WSClient 实例
   const wsClient = getWeComWebSocket(resolvedAccountId);
@@ -207,7 +213,7 @@ export const wecomPlugin: ChannelPlugin<ResolvedWeComAccount> = {
     normalizeTarget: (target) => {
       const trimmed = target.trim();
       if (!trimmed) return undefined;
-      return trimmed;
+      return normalizeWeComTarget(trimmed);
     },
     targetResolver: {
       looksLikeId: (id) => {
@@ -231,8 +237,7 @@ export const wecomPlugin: ChannelPlugin<ResolvedWeComAccount> = {
     },
     sendMedia: async ({to, text, mediaUrl, mediaLocalRoots, accountId}) => {
       const resolvedAccountId = accountId ?? DEFAULT_ACCOUNT_ID;
-      const channelPrefix = new RegExp(`^${CHANNEL_ID}:`, "i");
-      const chatId = to.replace(channelPrefix, "");
+      const chatId = normalizeWeComTarget(to);
 
       // 获取 WSClient 实例
       const wsClient = getWeComWebSocket(resolvedAccountId);

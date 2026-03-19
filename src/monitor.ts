@@ -188,6 +188,9 @@ function buildMessageContext(
       id: chatId,
     },
   });
+  const sessionKey = chatType === "group"
+    ? `${route.sessionKey}:sender:${body.from.userid}`
+    : route.sessionKey;
 
   // 构建会话标签
   const fromLabel = chatType === "group" ? `group:${chatId}` : `user:${body.from.userid}`;
@@ -214,7 +217,7 @@ function buildMessageContext(
     To: `${CHANNEL_ID}:${chatId}`,
     SenderId: body.from.userid,
 
-    SessionKey: route.sessionKey,
+    SessionKey: sessionKey,
     AccountId: account.accountId,
 
     ChatType: chatType,
