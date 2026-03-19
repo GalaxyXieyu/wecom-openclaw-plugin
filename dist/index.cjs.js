@@ -2197,11 +2197,14 @@ function createSdkLogger(runtime, accountId) {
  */
 async function monitorWeComProvider(options) {
     const { account, config, runtime, abortSignal } = options;
+    const EVENT_RECONNECT_COOLDOWN_MS = 5_000;
     runtime.log?.(`[${account.accountId}] Initializing WSClient with SDK...`);
     // 启动消息状态定期清理
     startMessageStateCleanup();
     return new Promise((resolve, reject) => {
         const logger = createSdkLogger(runtime, account.accountId);
+        let lastEventReconnectAt = 0;
+        let eventReconnectTimer = null;
         const wsClient = new aibotNodeSdk.WSClient({
             botId: account.botId,
             secret: account.secret,
@@ -2212,8 +2215,35 @@ async function monitorWeComProvider(options) {
         });
         // 清理函数：确保所有资源被释放
         const cleanup = async () => {
+            if (eventReconnectTimer) {
+                clearTimeout(eventReconnectTimer);
+                eventReconnectTimer = null;
+            }
             stopMessageStateCleanup();
             await cleanupAccount(account.accountId);
+        };
+        const scheduleReconnectForDisconnectedEvent = () => {
+            if (eventReconnectTimer) {
+                runtime.log?.(`[${account.accountId}] disconnected_event reconnect already scheduled`);
+                return;
+            }
+            const now = Date.now();
+            if (now - lastEventReconnectAt < EVENT_RECONNECT_COOLDOWN_MS) {
+                runtime.log?.(`[${account.accountId}] disconnected_event reconnect suppressed by cooldown (${EVENT_RECONNECT_COOLDOWN_MS}ms)`);
+                return;
+            }
+            lastEventReconnectAt = now;
+            eventReconnectTimer = setTimeout(() => {
+                eventReconnectTimer = null;
+                runtime.log?.(`[${account.accountId}] forcing reconnect after disconnected_event`);
+                try {
+                    wsClient.connect();
+                }
+                catch (err) {
+                    runtime.error?.(`[${account.accountId}] forced reconnect after disconnected_event failed: ${String(err)}`);
+                }
+            }, 0);
+            eventReconnectTimer.unref?.();
         };
         // 处理中止信号
         if (abortSignal) {
@@ -2252,6 +2282,12 @@ async function monitorWeComProvider(options) {
         });
         // 监听所有消息
         wsClient.on("message", async (frame) => {
+            const eventType = String(frame.body?.event?.eventtype ?? "").trim().toLowerCase();
+            if (frame.cmd === "aibot_event_callback" && eventType === "disconnected_event") {
+                runtime.log?.(`[${account.accountId}] received disconnected_event from wecom ws server`);
+                scheduleReconnectForDisconnectedEvent();
+                return;
+            }
             try {
                 await processWeComMessage({
                     frame,
