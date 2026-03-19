@@ -5,13 +5,15 @@
  * 解决全局 Map 的内存泄漏问题
  */
 
-import type { WSClient } from "@wecom/aibot-node-sdk";
+import type { WSClient, WsFrame } from "@wecom/aibot-node-sdk";
 import type { MessageState } from "./interface.js";
 import { createPersistentReqIdStore, type PersistentReqIdStore } from "./reqid-store.js";
 import {
   MESSAGE_STATE_TTL_MS,
   MESSAGE_STATE_CLEANUP_INTERVAL_MS,
   MESSAGE_STATE_MAX_SIZE,
+  PENDING_QUEUE_MAX_SIZE,
+  PENDING_MESSAGE_TTL_MS,
 } from "./const.js";
 
 // ============================================================================
@@ -40,6 +42,80 @@ export function setWeComWebSocket(accountId: string, client: WSClient): void {
  */
 export function deleteWeComWebSocket(accountId: string): void {
   wsClientInstances.delete(accountId);
+}
+
+// ============================================================================
+// 待发送消息队列（WebSocket 断开时缓存消息，重连后重发）
+// ============================================================================
+
+export interface PendingMessage {
+  id: string;
+  accountId: string;
+  payload: {
+    frame: WsFrame;
+    text: string;
+    finish: boolean;
+    streamId: string;
+  };
+  createdAt: number;
+}
+
+const pendingQueues = new Map<string, PendingMessage[]>();
+const processingAccounts = new Set<string>();
+
+function getOrCreatePendingQueue(accountId: string): PendingMessage[] {
+  let queue = pendingQueues.get(accountId);
+  if (!queue) {
+    queue = [];
+    pendingQueues.set(accountId, queue);
+  }
+  return queue;
+}
+
+export function addPendingMessage(message: PendingMessage): void {
+  const queue = getOrCreatePendingQueue(message.accountId);
+  if (queue.length >= PENDING_QUEUE_MAX_SIZE) {
+    queue.shift();
+  }
+  queue.push(message);
+}
+
+export function getPendingMessages(accountId: string): PendingMessage[] {
+  const queue = pendingQueues.get(accountId);
+  if (!queue) return [];
+
+  const now = Date.now();
+  const valid = queue.filter((msg) => now - msg.createdAt < PENDING_MESSAGE_TTL_MS);
+  if (valid.length !== queue.length) {
+    pendingQueues.set(accountId, valid);
+  }
+  return valid;
+}
+
+export function clearPendingMessages(accountId: string): void {
+  pendingQueues.delete(accountId);
+}
+
+export function isProcessingQueue(accountId: string): boolean {
+  return processingAccounts.has(accountId);
+}
+
+export function setProcessingQueue(accountId: string, processing: boolean): void {
+  if (processing) {
+    processingAccounts.add(accountId);
+  } else {
+    processingAccounts.delete(accountId);
+  }
+}
+
+export function removePendingMessage(accountId: string, messageId: string): void {
+  const queue = pendingQueues.get(accountId);
+  if (!queue) return;
+
+  const index = queue.findIndex((msg) => msg.id === messageId);
+  if (index !== -1) {
+    queue.splice(index, 1);
+  }
 }
 
 // ============================================================================
@@ -250,6 +326,9 @@ export async function cleanupAccount(accountId: string): Promise<void> {
     }
     // 注意：不删除 store，因为重连后可能还需要
   }
+
+  clearPendingMessages(accountId);
+  processingAccounts.delete(accountId);
 }
 
 /**
@@ -280,4 +359,7 @@ export async function cleanupAll(): Promise<void> {
 
   // 清空消息状态
   clearAllMessageStates();
+
+  pendingQueues.clear();
+  processingAccounts.clear();
 }

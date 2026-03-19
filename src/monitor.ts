@@ -30,6 +30,7 @@ import {
   MEDIA_IMAGE_PLACEHOLDER,
   MEDIA_DOCUMENT_PLACEHOLDER,
   MESSAGE_PROCESS_TIMEOUT_MS,
+  REPLY_SEND_TIMEOUT_MS,
   WS_HEARTBEAT_INTERVAL_MS,
   WS_MAX_RECONNECT_ATTEMPTS,
 } from "./const.js";
@@ -49,7 +50,12 @@ import {
   startMessageStateCleanup,
   stopMessageStateCleanup,
   cleanupAccount,
+  getPendingMessages,
+  removePendingMessage,
+  isProcessingQueue,
+  setProcessingQueue,
 } from "./state-manager.js";
+import { PENDING_MESSAGE_TTL_MS } from "./const.js";
 import { withTimeout } from "./timeout.js";
 import { fetchAndSaveMcpConfig } from "./mcp-config.js";
 
@@ -259,8 +265,9 @@ async function sendThinkingReply(params: {
   frame: WsFrame;
   streamId: string;
   runtime: RuntimeEnv;
+  accountId: string;
 }): Promise<void> {
-  const { wsClient, frame, streamId, runtime } = params;
+  const { wsClient, frame, streamId, runtime, accountId } = params;
   try {
     await sendWeComReply({
       wsClient,
@@ -269,6 +276,7 @@ async function sendThinkingReply(params: {
       runtime,
       finish: false,
       streamId,
+      accountId,
     });
   } catch (err) {
     runtime.error?.(`[wecom] Failed to send thinking message: ${String(err)}`);
@@ -339,10 +347,7 @@ async function sendMediaBatch(
  * 1. 有可见文本 → 用完整文本关闭
  * 2. 有媒体成功发送（通过 deliver 回调） → 用友好提示"文件已发送"
  * 3. 媒体发送失败 → 直接用错误摘要替换 thinking
- * 4. 其他 → 用通用"处理完成"提示
- *    （agent 可能已通过内置 message 工具直接发送了文件，
- *    该路径走 outbound.sendMedia 完全绕过 deliver 回调，
- *    所以 state 中无记录，但文件已实际送达）
+ * 4. 其他 → 静默关闭，不再补发默认完成提示
  */
 async function finishThinkingStream(ctx: DeliverContext): Promise<void> {
   const { wsClient, frame, state, runtime } = ctx;
@@ -365,10 +370,19 @@ async function finishThinkingStream(ctx: DeliverContext): Promise<void> {
     // outbound.sendMedia 成功发送了文件——该路径完全绕过 monitor 的 deliver
     // 回调，所以 state.deliverCalled / state.hasMedia 均为 false，但文件
     // 实际已送达用户。此时显示 "未生成回复" 会误导用户。
-    finishText = "✅ 处理完成。";
+    runtime.log?.("[wecom] Skip default completion reply for empty thinking stream");
+    return;
   }
 
-  await sendWeComReply({ wsClient, frame, text: finishText, runtime, finish: true, streamId: state.streamId });
+  await sendWeComReply({
+    wsClient,
+    frame,
+    text: finishText,
+    runtime,
+    finish: true,
+    streamId: state.streamId,
+    accountId: ctx.account.accountId,
+  });
 }
 
 /**
@@ -382,9 +396,10 @@ async function routeAndDispatchMessage(params: {
   frame: WsFrame;
   state: MessageState;
   runtime: RuntimeEnv;
+  accountId: string;
   onCleanup: () => void;
 }): Promise<void> {
-  const { ctxPayload, config, account, wsClient, frame, state, runtime, onCleanup } = params;
+  const { ctxPayload, config, account, wsClient, frame, state, runtime, accountId, onCleanup } = params;
   const core = getWeComRuntime();
   const ctx: DeliverContext = { wsClient, frame, state, account, runtime };
 
@@ -428,7 +443,15 @@ async function routeAndDispatchMessage(params: {
 
           // 中间帧：有可见文本时流式更新
           if (info.kind !== "final" && state.hasText && state.accumulatedText) {
-            await sendWeComReply({ wsClient, frame, text: state.accumulatedText, runtime, finish: false, streamId: state.streamId });
+            await sendWeComReply({
+              wsClient,
+              frame,
+              text: state.accumulatedText,
+              runtime,
+              finish: false,
+              streamId: state.streamId,
+              accountId,
+            });
           }
         },
         onError: (err, info) => {
@@ -566,7 +589,7 @@ async function processWeComMessage(params: {
   // Step 6: 发送"思考中"消息
   const shouldSendThinking = account.sendThinkingMessage ?? true;
   if (shouldSendThinking) {
-    await sendThinkingReply({ wsClient, frame, streamId, runtime });
+    await sendThinkingReply({ wsClient, frame, streamId, runtime, accountId: account.accountId });
   }
 
   // Step 7: 构建上下文并路由到核心处理流程（带整体超时保护）
@@ -583,6 +606,7 @@ async function processWeComMessage(params: {
         frame,
         state,
         runtime,
+        accountId: account.accountId,
         onCleanup: cleanupState,
       }),
       MESSAGE_PROCESS_TIMEOUT_MS,
@@ -600,6 +624,7 @@ async function processWeComMessage(params: {
           runtime,
           finish: true,
           streamId: state.streamId,
+          accountId: account.accountId,
         });
       }
     } catch (finishErr) {
@@ -631,6 +656,53 @@ function createSdkLogger(runtime: RuntimeEnv, accountId: string): Logger {
       runtime.error?.(`[${accountId}] ${message}`, ...args);
     },
   };
+}
+
+async function processPendingQueue(params: {
+  wsClient: WSClient;
+  accountId: string;
+  runtime: RuntimeEnv;
+}): Promise<void> {
+  const { wsClient, accountId, runtime } = params;
+  if (isProcessingQueue(accountId)) {
+    runtime.log?.(`[WeCom] Pending queue already being processed for account ${accountId}`);
+    return;
+  }
+
+  const pendingMessages = [...getPendingMessages(accountId)];
+  if (pendingMessages.length === 0) {
+    return;
+  }
+
+  setProcessingQueue(accountId, true);
+  try {
+    runtime.log?.(`[WeCom] Processing ${pendingMessages.length} pending message(s) for account ${accountId}`);
+    for (const msg of pendingMessages) {
+      if (Date.now() - msg.createdAt > PENDING_MESSAGE_TTL_MS) {
+        runtime.log?.(`[WeCom] Skipping expired pending message: ${msg.id}`);
+        removePendingMessage(accountId, msg.id);
+        continue;
+      }
+      if (!wsClient.isConnected) {
+        runtime.log?.("[WeCom] WSClient disconnected while processing pending queue, stopping");
+        break;
+      }
+      try {
+        const { frame, text, finish, streamId } = msg.payload;
+        await withTimeout(
+          wsClient.replyStream(frame, streamId, text, finish),
+          REPLY_SEND_TIMEOUT_MS,
+          `Pending message send timed out (streamId=${streamId})`,
+        );
+        runtime.log?.(`[WeCom] Sent pending message: ${msg.id}`);
+        removePendingMessage(accountId, msg.id);
+      } catch (err) {
+        runtime.error?.(`[WeCom] Failed to send pending message ${msg.id}: ${String(err)}`);
+      }
+    }
+  } finally {
+    setProcessingQueue(accountId, false);
+  }
 }
 
 // ============================================================================
@@ -724,6 +796,13 @@ export async function monitorWeComProvider(options: WeComMonitorOptions): Promis
 
       // 认证成功后自动拉取 MCP 配置（异步，失败不影响主流程）
       fetchAndSaveMcpConfig(wsClient, account.accountId, runtime);
+      processPendingQueue({
+        wsClient,
+        accountId: account.accountId,
+        runtime,
+      }).catch((err) => {
+        runtime.error?.(`[${account.accountId}] Failed to process pending queue: ${String(err)}`);
+      });
     });
 
     // 监听断开事件

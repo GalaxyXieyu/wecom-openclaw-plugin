@@ -103,6 +103,7 @@ export async function checkDmPolicy(params: {
           }),
           runtime,
           finish: true,
+          accountId: account.accountId,
         });
       } catch (err) {
         runtime.error?.(`[WeCom] Failed to send pairing reply to ${senderId}: ${String(err)}`);
